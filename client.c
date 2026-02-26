@@ -21,6 +21,9 @@
 #include <unistd.h>
 #include <errno.h>
 
+// OpenSSL headers
+#include <openssl/evp.h>
+
 // Networking headers
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -34,9 +37,39 @@
 
 // Constants
 #define MAX_TOKEN 1024 // Maximum bytes for a single key or value token during parsing.
+#define SHA256_DIGEST_LENGTH 32
+#define SHA256_HEX_LENGTH 65 // 64 hex chars + null terminator
 
 // Function prototypes
+/* ================================================================
+ * hashToHex():
+ * Converts a binary SHA256 hash (32 bytes) into a lowercase
+ * hexadecimal string (64 characters + null terminator).
+ *
+ * Parameters:
+ *   hash    - 32-byte binary hash from EVP_DigestFinal_ex()
+ *   hexStr  - output buffer, must be at least 65 bytes
+ * ================================================================ */
+void hashToHex(const unsigned char *hash, char *hexStr);
 
+/* ================================================================
+ * computeSHA256
+ * Computes the SHA256 hash of a buffer using the OpenSSL EVP API.
+ * 
+ * This wraps the three-step EVP digest process:
+ *   1. EVP_DigestInit_ex()  — initialize context for SHA-256
+ *   2. EVP_DigestUpdate()   — feed data into the hash
+ *   3. EVP_DigestFinal_ex() — finalize and retrieve the hash
+ * 
+ * Parameters:
+ *   buffer     - data to hash
+ *   bufferSize - number of bytes in buffer
+ *   hash       - output buffer for 32-byte binary hash
+ * 
+ * Returns: 0 on success, -1 on error
+ * ================================================================ */
+int computeSHA256(const unsigned char *buffer, size_t bufferSize,
+                  unsigned char *hash);
 /* ================================================================
  * openFile():
  * Prompts the user for a filename and returns an open FILE pointer.
@@ -58,6 +91,8 @@ cJSON *parseLine(const char *line);
  * Used by openFile() to clean fgets() input.
  * ================================================================ */
 char *rtrim(char *s);
+
+
 
 /* ================================================================
  * main():
@@ -159,6 +194,78 @@ int main(int argc, char *argv[]) {
     // Clean up and exit
     fclose(fptr);
     close(sd);
+    return 0;
+}
+
+/* ================================================================
+ * hashToHex():
+ * Converts a binary SHA256 hash (32 bytes) into a lowercase
+ * hexadecimal string (64 characters + null terminator).
+ *
+ * Parameters:
+ *   hash    - 32-byte binary hash from EVP_DigestFinal_ex()
+ *   hexStr  - output buffer, must be at least 65 bytes
+ * ================================================================ */
+void hashToHex(const unsigned char *hash, char *hexStr) {
+    for (int i = 0; i < SHA256_DIGEST_LENGTH; i++) {
+        sprintf(hexStr + (i * 2), "%02x", hash[i]);
+    }
+    hexStr[SHA256_HEX_LENGTH - 1] = '\0';
+}
+
+/* ================================================================
+ * computeSHA256():
+ * Computes the SHA256 hash of a buffer using the OpenSSL EVP API.
+ * 
+ * This wraps the three-step EVP digest process:
+ *   1. EVP_DigestInit_ex()  — initialize context for SHA-256
+ *   2. EVP_DigestUpdate()   — feed data into the hash
+ *   3. EVP_DigestFinal_ex() — finalize and retrieve the hash
+ * 
+ * Parameters:
+ *   buffer     - data to hash
+ *   bufferSize - number of bytes in buffer
+ *   hash       - output buffer for 32-byte binary hash
+ * 
+ * Returns: 0 on success, -1 on error
+ * ================================================================ */
+int computeSHA256(const unsigned char *buffer, size_t bufferSize, unsigned char *hash) {
+    unsigned int hashLength;
+
+    // Create a new digest context
+    EVP_MD_CTX *mdctx = EVP_MD_CTX_new();
+    if (mdctx == NULL) {
+        printf("Error: EVP_MD_CTX_new() failed\n");
+        return -1;
+    }
+
+    // Initialize the digest context with SHA256
+    // EVP_sha256() returns a pointer to the SHA256 algorithm.
+    // NULL for the engine parameter means use the default engine.
+    if (EVP_DigestInit_ex(mdctx, EVP_sha256(), NULL) != 1) {
+        printf("Error: EVP_DigestInit_ex() failed\n");
+        EVP_MD_CTX_free(mdctx);
+        return -1;
+    }
+
+    // Feed the data into the hash computation
+    // Feed the entire buffer at once.
+    if (EVP_DigestUpdate(mdctx, buffer, bufferSize) != 1) {
+        printf("Error: EVP_DigestUpdate() failed\n");
+        EVP_MD_CTX_free(mdctx);
+        return -1;
+    }
+
+    // Compute the final hash value
+    // hash receives the 32 byte digest, hashLength receives the length of the digest.
+    if (EVP_DigestFinal_ex(mdctx, hash, &hashLength) != 1) {
+        printf("Error: EVP_DigestFinal_ex() failed\n");
+        EVP_MD_CTX_free(mdctx);
+        return -1;
+    }
+
+    // Clean up/Free the digest context
+    EVP_MD_CTX_free(mdctx);
     return 0;
 }
 
