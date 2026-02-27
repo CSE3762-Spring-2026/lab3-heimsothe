@@ -20,13 +20,15 @@
  * Validates command-line arguments for multicast client/server programs.
  * 
  * Checks:
- *  1. Argument count (expects 3: program name, IP, port)
+ *  1. Argument count (expects 4: program name, IP, port, directory path)
  *  2. IPv4 address format using inet_pton()
  *  3. Multicast range check (first octet must be 224-239)
  *  4. Port is numeric (all digits) and in valid range (0-65535)
+ *  5. Directory path exists and is a directory
  *
  * On any validation failure, prints a descriptive error and exits.
- * On success, the parsed IP is stored in *addr and port in *port.
+ * On success, the parsed IP is stored in *addr and port in *port,
+ * and the directory path is stored in *dirPath.
  * ================================================================ */
 void validateArguments(int argc, char *argv[], struct in_addr *addr, int *port, char **dirPath) {
 
@@ -61,7 +63,7 @@ void validateArguments(int argc, char *argv[], struct in_addr *addr, int *port, 
         exit(1);
     }
 
-    // Step 4: Validate port number format (must be all digits)
+    // Step 4a: Validate port number format (must be all digits)
     for (size_t i = 0; i < strlen(argv[2]); i++) {
         if (!isdigit(argv[2][i])) {
             printf("Error: The port number isn't a number\n");
@@ -69,7 +71,7 @@ void validateArguments(int argc, char *argv[], struct in_addr *addr, int *port, 
         }
     }
 
-    // Step 5: Convert port string to integer and validate range (0-65535)
+    // Step 4b: Convert port string to integer and validate range (0-65535)
     *port = strtol(argv[2], NULL, 10);
     if (*port < 0 || *port > 65535) {
         printf("Error: Invalid port number\n");
@@ -77,7 +79,7 @@ void validateArguments(int argc, char *argv[], struct in_addr *addr, int *port, 
         exit(1);
     }
 
-    // Step 6: Validate directory path
+    // Step 5: Validate directory path
     struct stat dirStat;
     if (stat(argv[3], &dirStat) == -1) {
         perror("stat");
@@ -91,84 +93,7 @@ void validateArguments(int argc, char *argv[], struct in_addr *addr, int *port, 
     *dirPath = argv[3];
 }
 
-/* ================================================================
- * printJSONObject(): 
- * Display all key-value pairs in a cJSON object.
- *
- * Handles three JSON value types:
- *  - Strings: printed as-is (quoted strings retain their quotes)
- *  - Booleans: printed as "true" or "false"
- *  - Numbers: printed using %g (auto-formats integers and floats)
- *
- * Output format depends on the format parameter:
- *  MODE_CLIENT: Simple left-aligned "key: value"
- *  MODE_SERVER: Right-aligned columns (20 char minimum each)
- * 
- * DebugMode:
- *  0: Normal mode - prints JSON object in specified mode format
- *  1: Debug mode - prints JSON object in cJSON_Print format
- * ================================================================ */
-void printJSONObject(cJSON *obj, ProgramMode mode, int DebugMode) {
-    // Verify valid cJSON object.
-    if (obj == NULL || !cJSON_IsObject(obj)) {
-        printf("Error: Invalid JSON object\n");
-        return;
-    }
 
-    if (DebugMode == 1) {
-        printf("DEBUG MODE:\n");
-        printf("%s\n", cJSON_Print(obj));
-        return;
-    }
-
-    cJSON *item = NULL;
-    cJSON_ArrayForEach(item, obj) {
-        /*
-         * Print key based on format:
-         *  FORMAT_SERVER: Right-aligned, 20-char width
-         *  FORMAT_CLIENT: Left-aligned, no padding
-         */
-        if (mode == MODE_SERVER) {
-            printf("%20s: ", item->string);
-        }
-        else if (mode == MODE_CLIENT) {
-            printf("Parsed JSON data:\n");
-            printf("%s: ", item->string);
-        }
-
-        /*
-         * Print value based on cJSON type:
-         *   - String: use valuestring directly
-         *   - Boolean: print "true" or "false" based on cJSON_IsTrue()
-         *   - Number: use %g format (auto handles integers and floats)
-         */
-        if (cJSON_IsString(item)) {
-            if (mode == MODE_SERVER) {
-                printf("%20s\n", item->valuestring);
-            }
-            else {
-                printf("%s\n", item->valuestring);
-            }
-        }
-        else if (cJSON_IsBool(item)) {
-            const char *boolStr = cJSON_IsTrue(item) ? "true" : "false";
-            if (mode == MODE_SERVER) {
-                printf("%20s\n", boolStr);
-            }
-            else {
-                printf("%s\n", boolStr);
-            }
-        }
-        else if (cJSON_IsNumber(item)) {
-            if (mode == MODE_SERVER) {
-                printf("%20g\n", item->valuedouble);
-            }
-            else {
-                printf("%g\n", item->valuedouble);
-            }
-        }
-    }
-}
 
 /* ================================================================
  * setupSocket(): 

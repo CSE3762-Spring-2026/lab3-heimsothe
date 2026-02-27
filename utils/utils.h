@@ -19,39 +19,24 @@ typedef enum {
     MODE_SERVER
 } ProgramMode;
 
+
 /* ================================================================
  * validateArguments(): 
  * Validates command-line arguments for multicast client/server programs.
  * 
  * Checks:
- *  1. Argument count (expects 3: program name, IP, port)
+ *  1. Argument count (expects 4: program name, IP, port, directory path)
  *  2. IPv4 address format using inet_pton()
  *  3. Multicast range check (first octet must be 224-239)
  *  4. Port is numeric (all digits) and in valid range (0-65535)
+ *  5. Directory path exists and is a directory
  *
  * On any validation failure, prints a descriptive error and exits.
- * On success, the parsed IP is stored in *addr and port in *port.
+ * On success, the parsed IP is stored in *addr and port in *port,
+ * and the directory path is stored in *dirPath.
  * ================================================================ */
 void validateArguments(int argc, char *argv[], struct in_addr *addr, int *port, char **dirPath);
 
-/* ================================================================
- * printJSONObject(): 
- * Display all key-value pairs in a cJSON object.
- *
- * Handles three JSON value types:
- *  - Strings: printed as-is (quoted strings retain their quotes)
- *  - Booleans: printed as "true" or "false"
- *  - Numbers: printed using %g (auto-formats integers and floats)
- *
- * Output format depends on the format parameter:
- *  MODE_CLIENT: Simple left-aligned "key: value"
- *  MODE_SERVER: Right-aligned columns (20 char minimum each)
- * 
- * DebugMode:
- *  0: Normal mode - prints JSON object in specified mode format
- *  1: Debug mode - prints JSON object in cJSON_Print format
- * ================================================================ */
-void printJSONObject(cJSON *obj, ProgramMode mode, int DebugMode);
 
 /* ================================================================
  * setupSocket(): 
