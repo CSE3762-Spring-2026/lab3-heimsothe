@@ -26,9 +26,7 @@
 #include <dirent.h>
 
 // Networking headers
-#include <sys/socket.h>
 #include <netinet/in.h>
-#include <arpa/inet.h>
 
 // Project headers
 #include "cJSON.h"
