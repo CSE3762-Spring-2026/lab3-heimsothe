@@ -1,15 +1,16 @@
 /* ================================================================
- * client.c — UDP Client for JSON Object Transmission
+ * client.c — File Chunking Client with SHA256 Hashing
  * 
  * Author: Elijah Heimsoth
- * Date: 02-13-2026
+ * Date: 02-26-2026
  *
- * Reads a custom data file containing key:value pairs, constructs
- * JSON objects using the cJSON library, serializes them to JSON
- * strings, and sends them to a UDP multicast group.
+ * Reads a directory of files, breaks each into 500KB chunks,
+ * computes SHA256 hashes for each chunk and the full file,
+ * stores chunks in a CHUNKS/ subdirectory, and outputs a JSON
+ * array describing each file's metadata.
  *
- * Usage: ./client <multicast_ip> <port>
- * Example: ./client 239.0.0.1 5000
+ * Usage: ./client <multicast_ip> <port> <directory_path>
+ * Example: ./client 239.0.0.1 5000 /home/user/shared_files
  * ================================================================
  */
 
@@ -23,6 +24,7 @@
 // POSIX/system headers
 #include <unistd.h>
 #include <sys/stat.h>
+#include <dirent.h>
 
 // Networking headers
 #include <sys/socket.h>
@@ -63,8 +65,7 @@
  *
  * Returns: cJSON object with file metadata, or NULL on error
  * ================================================================ */
-cJSON *processFile(const char *filePath, const char *fileName,
-                   const char *chunksDir);
+cJSON *processFile(const char *filePath, const char *fileName, const char *chunksDir);
 
 /* ================================================================
  * hashToHex():
@@ -93,29 +94,8 @@ void hashToHex(const unsigned char *hash, char *hexStr);
  * 
  * Returns: 0 on success, -1 on error
  * ================================================================ */
-int computeSHA256(const unsigned char *buffer, size_t bufferSize,
-                  unsigned char *hash);
-/* ================================================================
- * openFile():
- * Prompts the user for a filename and returns an open FILE pointer.
- * Re-prompts on invalid filenames.
- * ================================================================ */
-FILE *openFile();
+int computeSHA256(const unsigned char *buffer, size_t bufferSize, unsigned char *hash);
 
-/* ================================================================
- * parseLine():
- * Parses a line of space-separated key:value pairs into a cJSON object.
- * Returns NULL for empty/invalid lines.
- * Any error on the line discards the entire line.
- * ================================================================ */
-cJSON *parseLine(const char *line);
-
-/* ================================================================
- * rtrim():
- * Strips trailing whitespace (including newline) from a string.
- * Used by openFile() to clean fgets() input.
- * ================================================================ */
-char *rtrim(char *s);
 
 
 
@@ -124,11 +104,13 @@ char *rtrim(char *s);
  * Main function and orchestrator for Client
  * 
  * Flow:
- *  1. Validate arguments (IP, multicast range, port)
+ *  1. Validate arguments (IP (multicast range), port, directory path)
  *  2. Create socket and complete server address struct
- *  3. Open the data file
- *  4. Read loop: parse each line, serialize, send
- *  5. Cleanup and exit
+ *  3. Create CHUNKS/ directory
+ *  4. Open directory and iterate over regular files
+ *  5. Process each file (chunk, hash, store)
+ *  6. Print JSON array of file metadata to stdout
+ *  7. Cleanup and exit
  * ================================================================ */
 int main(int argc, char *argv[]) {
     int sd; // Socket descriptor
@@ -153,71 +135,78 @@ int main(int argc, char *argv[]) {
     // Step 2: Create socket and complete server address struct
     setupSocket(&sd, portNumber, &server_address, MODE_CLIENT);
     printf("Socket created, server address set to %s:%d\n", argv[1], portNumber);
+    printf("Directory: %s\n", dirPath);
 
-    // Step 3: Open the data file
-    FILE *fptr = openFile();
+    // Step 3: Create CHUNKS/ subdirectory inside the given directory
+    char chunksDir[1024];
+    snprintf(chunksDir, sizeof(chunksDir), "%s/CHUNKS", dirPath);
     
-    printf("File opened successfully\n");
+    // mkdir() returns -1 on error; EEXIST means it already exists (OK)
+    if (mkdir(chunksDir, 0755) == -1 && errno != EEXIST) {
+        perror("mkdir");
+        printf("Error: Could not create CHUNKS directory: %s\n", chunksDir);
+        close(sd);
+        exit(1);
+    }
+    printf("CHUNKS directory: %s\n", chunksDir);
+
     printf("=====================================================\n\n");
 
-    // Step 4: Read loop: parse each line, serialize, send
-    char *line = NULL;
-    size_t lineLen = 0;
-    ssize_t lengthRead;
-    int sentCount = 0;
-
-    // getline() reads one line at a time
-    while ((lengthRead = getline(&line, &lineLen, fptr)) != -1) {
-        // Parse the line into a cJSON object
-        cJSON *json = parseLine(line);
-        if (json == NULL) {
-            continue; // Skip invalid/empty lines
-        }
-
-        /*
-         * Convert cJSON object to a JSON string.
-         * This is what will be sent over the network.
-         */
-        char *jsonString = cJSON_PrintUnformatted(json);
-        if (jsonString == NULL) {
-            printf("Error: cJSON_Print() allocation failed, skipping\n");
-            cJSON_Delete(json);
+    // Step 4: Open directory and iterate over files
+    DIR *dir = opendir(dirPath);
+    if (dir == NULL) {
+        perror("opendir");
+        printf("Error: Could not open directory: %s\n", dirPath);
+        close(sd);
+        exit(1);
+    }
+    
+    // Create the JSON array that will hold all file objects
+    cJSON *jsonArray = cJSON_CreateArray();
+    
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        // Skip "." and ".." directory entries
+        if (strcmp(entry->d_name, ".") == 0 ||
+            strcmp(entry->d_name, "..") == 0) {
             continue;
         }
 
-        // Print all key-value pairs.
-        printJSONObject(json, MODE_CLIENT, 0);
-        printf("\n");
+        // Build full path to the file
+        char filePath[1024];
+        snprintf(filePath, sizeof(filePath), "%s/%s", dirPath, entry->d_name);
 
-        // Send the JSON string
-        int bytesSent = sendto(sd, jsonString, strlen(jsonString), 0,
-                               (struct sockaddr *)&server_address,
-                               sizeof(server_address));
-        
-        if (bytesSent == -1) {
-            perror("sendto");
+        // Check if this entry is a regular file using stat()
+        struct stat entryStat;
+        if (stat(filePath, &entryStat) == -1) {
+            perror("stat");
+            printf("Error: Could not stat file: %s, skipping\n", entry->d_name);
+            continue;
         }
-        else {
-            printf("Sent %d bytes to %s:%d\n", bytesSent, argv[1], portNumber);
-            printf("\n");
-            sentCount++;
+        if (!S_ISREG(entryStat.st_mode)) {
+            continue; // Skip directories, symlinks, etc.
         }
 
-        // Clean up the cJSON object and the JSON string
-        cJSON_Delete(json);
-        cJSON_free(jsonString);
+        printf("Processing: %s (%lld bytes)\n", entry->d_name, entryStat.st_size);
 
-        // Wait for 0.5 seconds before sending the next JSON object
-        usleep(500000);
+        // Process the file: chunk it, hash it, store chunks
+        cJSON *fileObj = processFile(filePath, entry->d_name, chunksDir);
+        if (fileObj != NULL) {
+            cJSON_AddItemToArray(jsonArray, fileObj);
+        }
     }
 
-    // Clean up the line buffer
-    free(line);
+    closedir(dir);
 
-    printf("Done! Sent %d JSON objects.\n", sentCount);
-
-    // Clean up and exit
-    fclose(fptr);
+    // Step 6: Print the JSON array to stdout
+    char *jsonOutput = cJSON_Print(jsonArray);
+    if (jsonOutput != NULL) {
+        printf("\n%s\n", jsonOutput);
+        cJSON_free(jsonOutput);
+    }
+    
+    // Step 7: Cleanup
+    cJSON_Delete(jsonArray);
     close(sd);
     return 0;
 }
@@ -452,400 +441,4 @@ int computeSHA256(const unsigned char *buffer, size_t bufferSize, unsigned char 
     // Clean up/Free the digest context
     EVP_MD_CTX_free(mdctx);
     return 0;
-}
-
-/* ================================================================
- * openFile() — Prompt for filename, open and return FILE*
- * ================================================================
- */
-FILE *openFile() {
-    FILE *fptr = NULL;
-    char fileName[100]; // Buffer for user input (filename)
-
-    while (1) {
-        memset(fileName, 0, 100);
-        printf("What is the name of the data file? ");
-
-        if (fgets(fileName, sizeof(fileName), stdin) == NULL) {
-            perror("fgets");
-            exit(1);
-        }
-
-        rtrim(fileName);
-
-        if (strlen(fileName) == 0) {
-            printf("Error: Must enter a filename.\n");
-            continue;
-        }
-
-        fptr = fopen(fileName, "r");
-        if (fptr == NULL) {
-            printf("Error: Could not open file %s\n", fileName);
-            continue;
-        }
-
-        return fptr;
-    }
-}
-
-/* ================================================================
- * parseLine() — Stateful tokenizer for key:value pairs
- * 
- * This function tokenizes a line of text into key:value pairs.
- * For each pair, it:
- *  1. Extracts the key (everything before the ':')
- *  2. Extracts the value (quoted or unquoted)
- *  3. Adds the pair to a cJSON object
- * 
- * Validation:
- *  - If any key or value on the line fails validation, the ENTIRE
- *    line is discarded.
- *  - Keys must be non-empty with no whitespace or colons.
- *  - Values can be quoted or unquoted.
- *  - Unquoted values may not contain whitespace.
- *  - Quoted values keep their enclosing quotes as part of the value
- *  - Escaped characters are are valid and become plain characters
- *  - Example input:  msg:"hello \"world\""
- *  - Stored key: msg
- *  - Stored value: "hello "world""
- * 
- * Returns: cJSON* on success, NULL on empty/invalid lines
- * ================================================================
- */
-cJSON *parseLine(const char *line) {
-    const char *pos = line; // Current read position in the line
-    char key[MAX_TOKEN]; // Buffer for the current key
-    char value[MAX_TOKEN]; // Buffer for the current value
-    int pairCount = 0; // Number of key:value pairs added
-
-    // Step 1: Skip leading whitespace
-    while (*pos && isspace((unsigned char)*pos)) {
-        pos++;
-    }
-    
-    // If the line is empty, return NULL
-    if (*pos == '\0' || *pos == '\n') {
-        return NULL;
-    }
-
-    // Step 2: Create empty cJSON object
-    cJSON *obj = cJSON_CreateObject();
-    if (obj == NULL) {
-        return NULL;
-    }
-
-    // Step 3: Main parsing loop
-    while (*pos != '\0' && *pos != '\n') {
-        
-        // Skip whitespace between pairs
-        while (*pos && *pos != '\n' && isspace((unsigned char)*pos)) {
-            pos++;
-        }
-
-        // Check if we've reached the end after skipping whitespace
-        if (*pos == '\0' || *pos == '\n') {
-            break;
-        }
-
-        /*
-         * Extract key
-         * Valid key characters:
-         *  - anything except whitespace, ':', '"', '\\', '\0', and '\n'.
-         */
-        const char *keyStart = pos;
-        while (*pos != '\0' && *pos != '\n' && *pos != ':' &&
-               !isspace((unsigned char)*pos) && *pos != '"' && *pos != '\\') {
-            pos++;
-        }
-
-        // Check what character stopped the key scan (only ':' is a valid stop)
-        if (*pos != ':') {
-            if (isspace((unsigned char)*pos)) {
-                printf("Warning: whitespace in key, skipping line\n");
-            }
-            else if (*pos == '"') {
-                printf("Warning: quote character in key, skipping line\n");
-            }
-            else if (*pos == '\\') {
-                printf("Warning: backslash in key, skipping line\n");
-            }
-            else {
-                printf("Warning: no colon found in token, skipping line\n");
-            }
-
-            cJSON_Delete(obj);
-            return NULL;
-        }
-
-        // Calculate key length
-        int keyLen = (int)(pos - keyStart);
-
-        // Empty key — colon appeared at the start, like ":value"
-        if (keyLen == 0) {
-            printf("Warning: empty key found, skipping line\n");
-            cJSON_Delete(obj);
-            return NULL;
-        }
-
-        // Key exceeds buffer size
-        if (keyLen >= MAX_TOKEN) {
-            printf("Warning: key too long, skipping line\n");
-            cJSON_Delete(obj);
-            return NULL;
-        }
-
-        // Copy key into buffer and null-terminate
-        memcpy(key, keyStart, keyLen);
-        key[keyLen] = '\0';
-
-        // Advance past the ':' delimiter
-        pos++;
-
-        // Check for whitespace after colon
-        if (isspace((unsigned char)*pos)) {
-            printf("Warning: whitespace after colon for key '%s', skipping line\n", key);
-            cJSON_Delete(obj);
-            return NULL;
-        }
-
-        /* 
-         * Extract value
-         * 
-         * Two modes: Quoted and Unquoted
-         *  - Quoted: may contain spaces and escapes
-         *  - Unquoted: may not contain spaces or backslashes
-         */
-        int valueLen = 0;
-
-        // Quoted mode: value starts with '"'
-        if (*pos == '"') {
-            // Store the opening quote as part of the value
-            value[0] = '"';
-            valueLen++;
-
-            // Advance past the opening quote
-            pos++;
-
-            // Walk through the quoted content
-            while (*pos != '\0' && *pos != '\n') {
-
-                // Check for escape sequences
-                if (*pos == '\\') {
-                    char nextChar = *(pos + 1);
-
-                    // Trailing backslash — no character to escape.
-                    if (nextChar == '\0' || nextChar == '\n') {
-                        printf("Warning: trailing backslash in quoted value, skipping line\n");
-                        cJSON_Delete(obj);
-                        return NULL;
-                    }
-
-                    // Determine the escaped character
-                    char escaped;
-                    switch (nextChar) {
-                        case '"': /* \" -> " */
-                            escaped = '"';
-                            break;
-                        case '\\': /* \\ -> \ */
-                            escaped = '\\';
-                            break;
-                        case 'n': /* \n -> newline */
-                            escaped = '\n';
-                            break;
-                        case 't': /* \t -> tab */
-                            escaped = '\t';
-                            break;
-                        case 'r': /* \r -> carriage return */
-                            escaped = '\r';
-                            break;
-                        default:
-                            printf("Warning: unrecognized escape sequence '\\%c' in quoted value, skipping line\n", nextChar);
-                            cJSON_Delete(obj);
-                            return NULL;
-                    }
-
-                    // Check if the value is too long
-                    if (valueLen >= MAX_TOKEN - 1) {
-                        printf("Warning: value too long, skipping line\n");
-                        cJSON_Delete(obj);
-                        return NULL;
-                    }
-                    value[valueLen] = escaped;
-                    valueLen++;
-                    
-                    // Skip both the backslash and the escape char
-                    pos += 2;
-                }
-
-                else if (*pos == '"') {
-                    // Closing quote — end of quoted value
-                    break; // Exit the loop, store the end quote after the loop
-                }
-
-                else {
-                    // Regular character — copy it to the value buffer
-                    // Check if the value is too long
-                    if (valueLen >= MAX_TOKEN - 1) {
-                        printf("Warning: value too long, skipping line\n");
-                        cJSON_Delete(obj);
-                        return NULL;
-                    }
-                    value[valueLen] = *pos;
-                    valueLen++;
-                    pos++;
-                }
-            }
-
-            // Check for unclosed quote
-            if (*pos != '"') {
-                printf("Warning: unclosed quote, skipping line\n");
-                cJSON_Delete(obj);
-                return NULL;
-            }
-
-            // Store the closing quote as part of the value
-            if (valueLen >= MAX_TOKEN - 1) {
-                printf("Warning: value too long, skipping line\n");
-                cJSON_Delete(obj);
-                return NULL;
-            }
-
-            // Store the closing quote as part of the value
-            value[valueLen] = '"';
-            valueLen++;
-            value[valueLen] = '\0';
-
-            // Advance past the closing quote
-            pos++;   
-        }
-
-        // Unquoted mode
-        else {
-            const char *valueStart = pos;
-
-            /*
-             * Walk through the unquoted content
-             * Stopping at whitespace, newline, or backslash, or end of string.
-             */
-            while (*pos != '\0' && *pos != '\n' &&
-                   !isspace((unsigned char)*pos) && *pos != '\\') {
-                pos++;    
-            }
-
-            // Backslash in unquoted value — not allowed.
-            if (*pos == '\\') {
-                printf("Warning: backslash in unquoted value for key '%s', skipping line\n", key);
-                cJSON_Delete(obj);
-                return NULL;
-            }
-
-            valueLen = (int)(pos - valueStart);
-            
-            // Empty value — colon with nothing after it, like "key:"
-            if (valueLen == 0) {
-                printf("Warning: empty value for key '%s', skipping line\n", key);
-                cJSON_Delete(obj);
-                return NULL;
-            }
-
-            // Value exceeds buffer size
-            if (valueLen >= MAX_TOKEN) {
-                printf("Warning: value too long, skipping line\n");
-                cJSON_Delete(obj);
-                return NULL;
-            }
-
-            // Copy value into buffer and null-terminate
-            memcpy(value, valueStart, valueLen);
-            value[valueLen] = '\0';
-        }
-
-        /*
-         * Type Detection and cJSON Object Construction
-         *
-         * 1. Boolean: "true" or "false" (case-insensitive)
-         * 2. Number: valid numeric format (integers, floats, scientific notation)
-         * 3. String: everything else
-         * 4. Quoted values are always treated as strings.
-         */
-
-        // Quoted values are always strings
-        if (value[0] == '"') {
-            cJSON_AddStringToObject(obj, key, value);
-        }
-        // Boolean detection
-        else if (strcasecmp(value, "true") == 0) {
-            cJSON_AddBoolToObject(obj, key, 1);
-        }
-        else if (strcasecmp(value, "false") == 0) {
-            cJSON_AddBoolToObject(obj, key, 0);
-        }
-        // Number detection using strtod()
-        else {
-            /*
-             * strtod() converts a string to double:
-             *  - Integers: "42", "-5", "+5"
-             *  - Floats: "3.14", "-0.5"
-             *  - Scientific notation: "1e10", "3.14e-2"
-             *
-             * Validate by checking:
-             *  - endptr != value: at least one character was parsed
-             *  - *endptr == '\0': entire string was consumed (no trailing chars)
-             *  - errno != ERANGE: no overflow/underflow occurred
-             */
-            char *endptr;
-            errno = 0;  // Clear errno before strtod() call
-            double numValue = strtod(value, &endptr);
-
-            if (endptr != value && *endptr == '\0' && errno != ERANGE) {
-                // Valid number — store as cJSON number
-                cJSON_AddNumberToObject(obj, key, numValue);
-            }
-            else {
-                // Not a valid number — store as string
-                cJSON_AddStringToObject(obj, key, value);
-            }
-        }
-
-        pairCount++;
-    }
-
-    // If no pairs were successfully parsed, discard the object.
-    if (pairCount == 0) {
-        cJSON_Delete(obj);
-        return NULL;
-    }
-
-    return obj;
-}
-
-/* ================================================================
- * rtrim() — Strip trailing whitespace
- * 
- * This function:
- *  1. Strips trailing whitespace (including newline) from a string
- *  2. Is used by openFile() to clean fgets() input
- * ================================================================
- */
-char *rtrim(char *s) {
-    char *back;
-
-    // Guards against NULL or empty strings
-    if (s == NULL || *s == '\0') {
-        return s;
-    }
-
-    // Start at the last character of the string before the null terminator
-    back = s + strlen(s) - 1;
-
-    // Walk backwards while the character is whitespace
-    while (back >= s && isspace((unsigned char)*back)) {
-        back--;
-    }
-
-    // Place null terminator after the last non-whitespace character
-    *(back + 1) = '\0';
-
-    // Return the trimmed string
-    return s;
 }
