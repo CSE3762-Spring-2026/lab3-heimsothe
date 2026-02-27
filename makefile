@@ -1,8 +1,8 @@
 # Makefile for client and server
 
 CC = gcc
-SRCS = client.c utils/utils.c cJSON.c
-HDRS = cJSON.h utils/utils.h
+SRCS = client.c file_processing.c utils/utils.c cJSON.c
+HDRS = cJSON.h file_processing.h utils/utils.h
 CFLAGS = -g -Wall
 
 # setup for system
