@@ -187,7 +187,7 @@ int main(int argc, char *argv[]) {
             continue; // Skip directories, symlinks, etc.
         }
 
-        printf("Processing: %s (%lld bytes)\n", entry->d_name, entryStat.st_size);
+        printf("Processing: %s (%lld bytes)\n", entry->d_name, (long long)entryStat.st_size);
 
         // Process the file: chunk it, hash it, store chunks
         cJSON *fileObj = processFile(filePath, entry->d_name, chunksDir);
@@ -234,7 +234,7 @@ cJSON *processFile(const char *filePath, const char *fileName,
     // Open the file in binary read mode
     FILE *fp = fopen(filePath, "rb");
     if (fp == NULL) {
-        perror("fopen");
+        perror("fopen file");
         printf("Warning: Could not open file %s, skipping\n", filePath);
         return NULL;
     }
@@ -312,7 +312,7 @@ cJSON *processFile(const char *filePath, const char *fileName,
         
         FILE *chunkFp = fopen(chunkPath, "wb");
         if (chunkFp == NULL) {
-            perror("fopen");
+            perror("fopen chunk");
             printf("Error: Could not write chunk file %s\n", chunkPath);
             EVP_MD_CTX_free(fileCtx);
             cJSON_Delete(chunkHashesArray);
